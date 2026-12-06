@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS PLAYER (
     player_id INTEGER PRIMARY KEY,
     full_name TEXT NOT NULL,
     birth_date TEXT,
-    height_inches INTEGER,
+    height TEXT,
     weight INTEGER,
     primary_position TEXT,
     bat_side TEXT,
