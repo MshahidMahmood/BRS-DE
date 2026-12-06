@@ -108,6 +108,7 @@ def load_players(conn, player_ids, batch_size=50):
     if missing:
         log.warning("PLAYER: %d IDs not returned by the API: %s", len(missing), sorted(missing))
     log.info("PLAYER: %d rows", len(rows))
+    return {r[0] for r in rows}
 
 def load_schedule(conn, start_date, end_date):
     """Load games for the date range; return game_pks of completed games."""
@@ -220,8 +221,75 @@ def fetch_pitches (game_pks):
     log.info("STATCAST: fetched %d pitch rows from %d games", len(rows), len(game_pks))
     return rows, player_ids
 
+def update_statcast_metrics(conn):
+    """"Fill statcast metrics for all pitches in the PITCH table that are missing them."""
+    conn.execute("""
+        UPDATE BOX_SCORE
+        SET sc_pitch_count =  agg.n,
+            sc_avg_velo = agg.avg_velo,
+            sc_max_velo = agg.max_velo
+    FROM (
+        SELECT game_pk, pitcher_id,
+               COUNT(*) AS n,
+               ROUND(AVG(release_speed), 1) AS avg_velo,
+               MAX(release_speed) AS max_velo
+        FROM PITCH
+        GROUP BY game_pk, pitcher_id
+    ) AS agg
+    WHERE BOX_SCORE.game_pk = agg.game_pk AND BOX_SCORE.player_id = agg.pitcher_id
+    """)
+    mismatches = conn.execute("""
+        SELECT COUNT(*)
+        FROM BOX_SCORE
+        WHERE pitches_thrown IS NOT NULL AND (sc_pitch_count IS NULL OR sc_pitch_count != pitches_thrown) 
+        """).fetchone()[0]
+    if mismatches:
+        log.warning("STATCAST: %d BOX_SCORE rows have mismatched pitch counts", mismatches)
 
 
+TRANSACTION_COLUMNS = [
+    "transaction_id", "player_id", "player_name",
+    "from_team_id", "from_team_name", "to_team_id", "to_team_name",
+    "transaction_date", "effective_date", "type_code", "type_desc", "description",
+]
+
+def fetch_transactions(start_date, end_date):
+    """Fetch transactions for the date range; return rows and the player IDs referenced."""
+    url = f"{STATS_API}/transactions?startDate={start_date}&endDate={end_date}&sportId=1"
+    rows, player_ids = [], set()
+    for t in get_json(url).get("transactions", []):
+        person = t.get("person") or {}
+        from_team = t.get("fromTeam") or {}
+        to_team = t.get("toTeam") or {}
+        if person.get("id"):
+            player_ids.add(person["id"])
+        rows.append((
+            t["id"], person.get("id"), person.get("fullName"),
+            from_team.get("id"), from_team.get("name"),
+            to_team.get("id"), to_team.get("name"),
+            t.get("date"), t.get("effectiveDate"),
+            t.get("typeCode"), t.get("typeDesc"), t.get("description"),
+        ))
+    log.info("TRANSACTIONS: fetched %d rows", len(rows))
+    return rows, player_ids
+
+def load_transactions(conn, rows, loaded_player_ids, start_date, end_date):
+    """Replace transactions in the date range (idempotent: delete, then insert)."""
+    unknown = 0
+    clean = []
+    for r in rows:
+        if r[1] is not None and r[1] not in loaded_player_ids:
+            r = (r[0], None) + r[2:]  # keep the record and name, drop the unmatched player ID
+            unknown += 1
+        clean.append(r)
+    conn.execute("DELETE FROM TRANSACTIONS WHERE transaction_date BETWEEN ? AND ?",
+                 (start_date.isoformat(), end_date.isoformat()))
+    conn.executemany(
+        f"INSERT INTO TRANSACTIONS ({', '.join(TRANSACTION_COLUMNS)}) "
+        f"VALUES ({', '.join('?' for _ in TRANSACTION_COLUMNS)})",
+        clean,
+    )
+    log.info("TRANSACTIONS: %d rows (%d with player not found in PLAYER)", len(clean), unknown)
 
 
 
@@ -234,9 +302,12 @@ def main():
         game_pks = load_schedule(conn, args.start, args.end)
         box_rows, player_ids = fetch_boxscore(game_pks)
         pitch_rows, pitch_player_ids = fetch_pitches(game_pks)
-        load_players(conn, player_ids | pitch_player_ids)
+        txn_rows, txn_player_ids = fetch_transactions(args.start, args.end)
+        loaded_ids = load_players(conn, player_ids | pitch_player_ids | txn_player_ids)
         upsert(conn, "BOX_SCORE", BOX_SCORE_COLUMNS, ["game_pk", "player_id"], box_rows)
         upsert(conn, "PITCH", PITCH_COLUMNS, ["game_pk", "at_bat_number", "pitch_number"], pitch_rows)
+        update_statcast_metrics(conn)
+        load_transactions(conn, txn_rows, loaded_ids, args.start, args.end)
         log.info("BOX_SCORE: %d rows, PITCH: %d rows", len(box_rows), len(pitch_rows))
         conn.commit()
     finally:
