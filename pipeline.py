@@ -5,6 +5,8 @@ import time
 from datetime import date
 from pathlib import Path
 import requests
+import io 
+import pandas as pd
 
 STATS_API = "https://statsapi.mlb.com/api/v1"
 SCHEMA_PATH = Path(__file__).parent / "schema.sql"
@@ -33,17 +35,20 @@ def connect_db(db_path):
 
 #HTTP
 
-def get_json(url, tries=3):
+def fetch(url, tries=3):
     for i in range(tries):
         try:
-            response = session.get(url, timeout=10)
+            response = session.get(url, timeout=30)
             response.raise_for_status()
-            return response.json()
+            return response
         except requests.RequestException as e:
             log.warning("Request failed (%s), attempt %d/%d: %s", e, i + 1, tries, url)
             if i == tries - 1:
                 raise
             time.sleep(2 ** i)
+
+def get_json(url):
+    return fetch(url).json()
 
 def upsert(conn, table, columns, key_columns, rows):
     if not rows:
@@ -140,6 +145,86 @@ def load_schedule(conn, start_date, end_date):
              len(rows), data.get("totalGames"), len(final_game_pks))
     return final_game_pks
 
+def stat(group, key):
+    """ return a stat from a batting/pitching dictionary, or None if not present """
+    return group.get(key) if group else None
+
+def fetch_boxscore(game_pks):
+    """Fetch box scores for the given games; return BOX_SCORE rows and the set of player IDs seen."""
+    rows, player_ids = [], set()
+    for game_pk in game_pks:
+        box = get_json(f"{STATS_API}/game/{game_pk}/boxscore")
+        for side in ["home", "away"]:
+            team = box["teams"][side]
+            for p in team["players"].values():
+                bat, pit = p["stats"]["batting"], p["stats"]["pitching"]
+                if not bat and not pit:
+                    continue  # rostered but didn't play
+                player_id = p["person"]["id"]
+                player_ids.add(player_id)
+                order = p.get("battingOrder")
+                rows.append((
+                    game_pk, player_id, team["team"]["id"],
+                    p["position"]["abbreviation"],
+                    int(order) if order else None,
+                    stat(bat, "atBats"), stat(bat, "runs"), stat(bat, "hits"),
+                    stat(bat, "homeRuns"), stat(bat, "rbi"),
+                    stat(bat, "baseOnBalls"), stat(bat, "strikeOuts"),
+                    stat(pit, "outs"), stat(pit, "hits"), stat(pit, "runs"),
+                    stat(pit, "earnedRuns"), stat(pit, "baseOnBalls"),
+                    stat(pit, "strikeOuts"), stat(pit, "numberOfPitches"),
+                ))
+    log.info("BOX_SCORE: fetched %d player-game rows from %d games", len(rows), len(game_pks))
+    return rows, player_ids
+
+BOX_SCORE_COLUMNS = [
+    "game_pk", "player_id", "team_id", "position", "batting_order",
+    "at_bats", "runs", "hits", "home_runs", "rbi",
+    "walks", "strikeouts",
+    "outs_pitched", "hits_allowed", "runs_allowed", "earned_runs",
+    "walks_allowed", "strikeouts_pitched", "pitches_thrown"
+]
+
+STATCAST_URL = "https://baseballsavant.mlb.com/statcast_search/csv?all=true&type=details&game_pk={}"
+PITCH_COLUMNS = [
+    "game_pk", "at_bat_number", "pitch_number", "inning", "inning_topbot",
+    "outs_when_up", "balls", "strikes", "pitcher_id", "batter_id",
+    "p_throws", "stand", "pitch_type", "release_speed", "release_spin_rate",
+    "release_extension", "pfx_x", "pfx_z", "plate_x", "plate_z",
+    "type", "description", "events",
+]
+
+def fetch_pitches (game_pks):
+    """Fetch pitch-level data for the given games; return PITCH rows."""
+    frames = []
+    for game_pk in game_pks:
+        text = fetch(STATCAST_URL.format(game_pk)).text
+        df = pd.read_csv(io.StringIO(text)) if text.strip() else pd.DataFrame()
+        if df.empty:
+            log.warning("STATCAST: no data returned for game %d", game_pk)
+            continue
+        frames.append(df)
+        time.sleep(1)  # avoid rate limiting
+    if not frames:
+        return [], set()
+
+    df = pd.concat(frames, ignore_index=True)
+    df = df.rename(columns={
+        "pitcher": "pitcher_id",
+        "batter": "batter_id",})
+    df = df.reindex(columns=PITCH_COLUMNS)
+    df = df.drop_duplicates(subset=["game_pk", "at_bat_number", "pitch_number"])
+
+    player_ids = set(df["pitcher_id"].dropna().astype(int)) | set(df["batter_id"].dropna().astype(int))
+    rows = df.astype(object).where(df.notna(), None).values.tolist()
+    log.info("STATCAST: fetched %d pitch rows from %d games", len(rows), len(game_pks))
+    return rows, player_ids
+
+
+
+
+
+
 #main 
 def main():
     args = parse_args()
@@ -147,6 +232,12 @@ def main():
     try:
         load_teams(conn)
         game_pks = load_schedule(conn, args.start, args.end)
+        box_rows, player_ids = fetch_boxscore(game_pks)
+        pitch_rows, pitch_player_ids = fetch_pitches(game_pks)
+        load_players(conn, player_ids | pitch_player_ids)
+        upsert(conn, "BOX_SCORE", BOX_SCORE_COLUMNS, ["game_pk", "player_id"], box_rows)
+        upsert(conn, "PITCH", PITCH_COLUMNS, ["game_pk", "at_bat_number", "pitch_number"], pitch_rows)
+        log.info("BOX_SCORE: %d rows, PITCH: %d rows", len(box_rows), len(pitch_rows))
         conn.commit()
     finally:
         conn.close()
